@@ -977,7 +977,7 @@ body.camera-on .mouse-hint {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 7px;
-  margin: 20px 0 18px;
+  margin: 20px 0 14px;
 }
 
 .city-meta div {
@@ -1001,6 +1001,51 @@ body.camera-on .mouse-hint {
   font-size: 12px;
   font-weight: 500;
   color: var(--muted-strong);
+}
+
+.city-imagery {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin: 0 0 13px;
+  font-family: var(--mono);
+  font-size: 7.5px;
+  line-height: 1.6;
+  letter-spacing: 0.05em;
+  color: rgba(176, 204, 232, 0.56);
+}
+
+.city-imagery i {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  margin-top: 3px;
+  border-radius: 50%;
+  background: rgba(160, 200, 235, 0.4);
+  transition: background 0.25s, box-shadow 0.25s;
+}
+
+.city-imagery[data-state="loading"] i {
+  background: var(--gold);
+  box-shadow: 0 0 8px rgba(255, 199, 128, 0.8);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.city-imagery[data-state="ready"] {
+  color: rgba(190, 220, 242, 0.64);
+}
+
+.city-imagery[data-state="ready"] i {
+  background: var(--cyan);
+  box-shadow: 0 0 8px rgba(127, 231, 255, 0.8);
+}
+
+.city-imagery[data-state="error"] {
+  color: rgba(255, 178, 154, 0.66);
+}
+
+.city-imagery[data-state="error"] i {
+  background: rgba(255, 154, 122, 0.75);
 }
 
 .city-return {

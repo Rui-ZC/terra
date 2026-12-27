@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#02040a">
 <title>TERRA · 交互式地球</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='31' fill='%23040b13'/%3E%3Ccircle cx='32' cy='32' r='19' fill='%2353d6c7'/%3E%3Cpath d='M8 32h48M32 8c8 8 8 40 0 48M32 56c-8-8-8-40 0-48' stroke='%2305131a' stroke-width='2' fill='none' opacity='.6'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="styles.css?v=4">
+<link rel="stylesheet" href="styles.css?v=5">
 <script type="importmap">
 {
   "imports": {
@@ -43,7 +43,7 @@
 <aside id="intro" class="intro-panel">
   <div class="intro-eyebrow"><i></i> INTERACTIVE EARTH <span>01</span></div>
   <h1>让手掌<br><em>转动地球</em></h1>
-  <p class="intro-copy">打开摄像头，用真实的手势穿过大气层。旋转、缩放，或捏合一颗遥远的城市。</p>
+  <p class="intro-copy">打开摄像头，用真实的手势穿过大气层。旋转、缩放，或捏合一颗城市，贴近它的高清卫星影像。</p>
   <div class="intro-actions">
     <button id="enableBtn" class="btn primary">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8V5a1 1 0 0 1 1-1h3M20 8V5a1 1 0 0 0-1-1h-3M4 16v3a1 1 0 0 0 1 1h3M20 16v3a1 1 0 0 1-1 1h-3"/><circle cx="12" cy="12" r="3.2"/></svg>
@@ -127,6 +127,9 @@
     <div><span>此刻</span><b id="cityDay">日间</b></div>
     <div><span>时区</span><b id="cityZone">UTC+8</b></div>
   </div>
+  <div class="city-imagery" id="cityImagery" data-state="idle" aria-live="polite">
+    <i></i><span id="cityImageryText">全球底图</span>
+  </div>
   <button id="cityReturn" class="city-return">回到自由视角 <kbd>ESC</kbd></button>
 </article>
 
@@ -160,6 +163,6 @@
 
 <div id="toast" class="toast"></div>
 
-<script type="module" src="./js/app.js?v=4"></script>
+<script type="module" src="./js/app.js?v=5"></script>
 </body>
 </html>

@@ -8,7 +8,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { HandTracker } from './hands.js?v=4';
+import { HandTracker } from './hands.js?v=5';
 
 const $ = (id) => document.getElementById(id);
 const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
@@ -21,11 +21,24 @@ const FRONT = new THREE.Vector3(0, 0, 1);
 const SUN_DIR = new THREE.Vector3(0.82, 0.3, 0.62).normalize();
 const MODEL_BYTES = 7819105;
 
-// Closest camera distance to the earth centre. At 1.9 the globe fills the
-// viewport while the 8K surface map stays close to 1:1 pixel sharpness; the
-// atmosphere shell (radius 1.062) is far behind the camera plane.
-const ZOOM_FLOOR = 1.9;
+// Orbit floor keeps the 8K map near 1:1 sharpness. Selecting a city unlocks a
+// closer inspection floor, where the on-demand city imagery patch takes over.
+const ZOOM_ORBIT_FLOOR = 1.9;
+const ZOOM_FLOOR = 1.035;
+const MIN_ZOOM_HEIGHT = 0.02;
 const ZOOM_CEIL_FACTOR = 1.7;
+
+// City imagery: on-demand 2048×2048 Esri World Imagery export, centred on the
+// selected city and covering a physical square of roughly 440 km × 440 km.
+// It is never bundled with the site; failures/offline leave the local globe.
+const CITY_IMAGERY_SERVICE = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/export';
+// Exact copyrightText reported by the World Imagery service metadata.
+const CITY_IMAGERY_ATTRIBUTION = 'Source: Esri, Vantor, Earthstar Geographics, and the GIS User Community';
+const CITY_IMAGERY_HALF_LAT = 2.0;
+const CITY_IMAGERY_SIZE = 2048;
+const CITY_IMAGERY_TIMEOUT = 20000;
+const CITY_IMAGERY_CACHE = 2;
+const cityImageryAllowed = !urlParams.has('nocity') && !navigator.connection?.saveData;
 
 const CITIES = [
   {
@@ -103,6 +116,7 @@ const state = {
   globeTarget: { x: 0, y: 0 },
   introHidden: false,
   guideOpen: false,
+  deepZoom: false,
   pointerDrag: null,
   multiTouch: null,
   handCursorVisible: false,
@@ -335,12 +349,23 @@ setTimeout(() => {
    earth
    ------------------------------------------------------------ */
 
+const cityFallbackTexture = new THREE.DataTexture(
+  new Uint8Array([0, 0, 0, 255]),
+  1,
+  1,
+  THREE.RGBAFormat,
+);
+cityFallbackTexture.needsUpdate = true;
+
 const earthUniforms = {
   uDay: { value: maps.day },
   uNight: { value: maps.night },
   uSpec: { value: maps.spec },
   uNormal: { value: maps.normal },
   uSun: { value: SUN_DIR },
+  uCityMap: { value: cityFallbackTexture },
+  uCityRect: { value: new THREE.Vector4(0, 0, 1, 1) },
+  uCityMix: { value: 0 },
 };
 
 const earthMaterial = new THREE.ShaderMaterial({
@@ -364,6 +389,9 @@ const earthMaterial = new THREE.ShaderMaterial({
     uniform sampler2D uSpec;
     uniform sampler2D uNormal;
     uniform vec3 uSun;
+    uniform sampler2D uCityMap;
+    uniform vec4 uCityRect; // lonMin, latMin, 1 / dLon, 1 / dLat
+    uniform float uCityMix;
 
     varying vec2 vUv;
     varying vec3 vNormalW;
@@ -389,6 +417,18 @@ const earthMaterial = new THREE.ShaderMaterial({
       float diffuse = max(ndl, 0.0);
 
       vec3 dayC = texture2D(uDay, vUv).rgb;
+      if (uCityMix > 0.001) {
+        vec2 cityUv = vec2(
+          (vUv.x * 360.0 - 180.0 - uCityRect.x) * uCityRect.z,
+          (vUv.y * 180.0 - 90.0 - uCityRect.y) * uCityRect.w
+        );
+        float inside = step(0.0, cityUv.x) * step(cityUv.x, 1.0)
+          * step(0.0, cityUv.y) * step(cityUv.y, 1.0);
+        vec2 feather = smoothstep(vec2(0.0), vec2(0.16), min(cityUv, 1.0 - cityUv));
+        float cityMask = inside * feather.x * feather.y * uCityMix;
+        vec3 cityC = texture2D(uCityMap, clamp(cityUv, 0.0, 1.0)).rgb;
+        dayC = mix(dayC, cityC, cityMask);
+      }
       float luma = dot(dayC, vec3(0.2126, 0.7152, 0.0722));
       dayC = mix(vec3(luma), dayC, 1.28);
       dayC = pow(max(dayC, 0.0), vec3(1.05)) * 1.06;
@@ -698,8 +738,9 @@ function formatCoord(lat, lon) {
 }
 
 for (const data of CITIES) {
+  const anchorDir = latLonToVector3(data.lat, data.lon, 1).normalize();
   const anchor = new THREE.Object3D();
-  anchor.position.copy(latLonToVector3(data.lat, data.lon, 1.008));
+  anchor.position.copy(anchorDir).multiplyScalar(1.008);
   cityGroup.add(anchor);
 
   const sprite = new THREE.Sprite(
@@ -733,10 +774,11 @@ for (const data of CITIES) {
   const city = {
     ...data,
     anchor,
+    anchorDir,
     sprite,
     el: button,
     screen: { x: 0, y: 0, facing: 0, visible: false },
-    cache: { visible: false, opacity: 0, x: NaN, y: NaN, glow: NaN },
+    cache: { visible: false, opacity: 0, x: NaN, y: NaN, glow: null, lift: null },
   };
   cityObjects.push(city);
 }
@@ -745,6 +787,266 @@ for (const data of CITIES) {
 globe.updateMatrixWorld(true);
 globe.quaternion.copy(cityQuaternion(cityObjects[0]));
 globe.updateMatrixWorld(true);
+
+/* ------------------------------------------------------------
+   city satellite imagery (on-demand, local globe fallback)
+   ------------------------------------------------------------ */
+
+const cityImagery = {
+  enabled: cityImageryAllowed,
+  cache: new Map(),
+  activeCity: null,
+  activeTexture: null,
+  pendingCity: null,
+  pendingTexture: null,
+  pendingRect: null,
+  loadingCity: null,
+  controller: null,
+  token: 0,
+  mix: 0,
+  targetMix: 0,
+  state: 'idle',
+  labelState: '',
+  labelText: '',
+  requests: 0,
+  loaded: 0,
+  failed: 0,
+  lastError: '',
+};
+
+function cityPatch(city) {
+  const halfLat = CITY_IMAGERY_HALF_LAT;
+  const halfLon = halfLat / Math.max(Math.cos(city.lat * DEG), 0.2);
+  const lonMin = city.lon - halfLon;
+  const lonMax = city.lon + halfLon;
+  const latMin = city.lat - halfLat;
+  const latMax = city.lat + halfLat;
+  const bbox = `${lonMin.toFixed(5)},${latMin.toFixed(5)},${lonMax.toFixed(5)},${latMax.toFixed(5)}`;
+  const url = `${CITY_IMAGERY_SERVICE}?bbox=${bbox}&bboxSR=4326&imageSR=4326`
+    + `&size=${CITY_IMAGERY_SIZE},${CITY_IMAGERY_SIZE}&format=jpg&f=image&quality=85`;
+  return {
+    url,
+    bbox,
+    rect: new THREE.Vector4(lonMin, latMin, 1 / (lonMax - lonMin), 1 / (latMax - latMin)),
+  };
+}
+
+function setCityImageryLabel(stateName, text) {
+  cityImagery.state = stateName;
+  if (cityImagery.labelState === stateName && cityImagery.labelText === text) return;
+  cityImagery.labelState = stateName;
+  cityImagery.labelText = text;
+  const box = $('cityImagery');
+  const label = $('cityImageryText');
+  if (box) box.dataset.state = stateName;
+  if (label) label.textContent = text;
+}
+
+function evictCityTextures(protect) {
+  while (cityImagery.cache.size > CITY_IMAGERY_CACHE) {
+    let removed = false;
+    for (const [city, texture] of cityImagery.cache) {
+      if (texture === cityImagery.activeTexture
+        || texture === cityImagery.pendingTexture
+        || texture === protect) continue;
+      cityImagery.cache.delete(city);
+      texture.dispose();
+      removed = true;
+      break;
+    }
+    if (!removed) break;
+  }
+}
+
+function cacheCityTexture(city, texture) {
+  const previous = cityImagery.cache.get(city);
+  if (previous && previous !== texture) {
+    if (previous !== cityImagery.activeTexture && previous !== cityImagery.pendingTexture) {
+      previous.dispose();
+    }
+  }
+  cityImagery.cache.delete(city);
+  cityImagery.cache.set(city, texture);
+  evictCityTextures(texture);
+}
+
+function applyCityImagery(texture, city, rect) {
+  earthUniforms.uCityMap.value = texture;
+  earthUniforms.uCityRect.value.copy(rect);
+  cityImagery.activeCity = city;
+  cityImagery.activeTexture = texture;
+  cityImagery.pendingCity = null;
+  cityImagery.pendingTexture = null;
+  cityImagery.pendingRect = null;
+  cityImagery.targetMix = 1;
+  setCityImageryLabel('ready', CITY_IMAGERY_ATTRIBUTION);
+}
+
+function queueCityImagery(texture, city, rect) {
+  if (cityImagery.activeTexture === texture && cityImagery.activeCity === city) {
+    cityImagery.targetMix = 1;
+    setCityImageryLabel('ready', CITY_IMAGERY_ATTRIBUTION);
+    return;
+  }
+  if (cityImagery.mix <= 0.05) {
+    applyCityImagery(texture, city, rect);
+    return;
+  }
+  // Fade the previous patch out before swapping textures so the change of
+  // city never flashes mismatched imagery.
+  cityImagery.pendingCity = city;
+  cityImagery.pendingTexture = texture;
+  cityImagery.pendingRect = rect;
+  cityImagery.targetMix = 0;
+  setCityImageryLabel('loading', '正在切换城市高清影像…');
+}
+
+async function requestCityImagery(city, patch, token, controller) {
+  let timer = 0;
+  let objectUrl = '';
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error('timeout'));
+    }, CITY_IMAGERY_TIMEOUT);
+  });
+  try {
+    const response = await Promise.race([
+      fetch(patch.url, {
+        mode: 'cors',
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer',
+        signal: controller.signal,
+      }),
+      timeout,
+    ]);
+    if (!response.ok) throw new Error(`http ${response.status}`);
+    const blob = await response.blob();
+    if (!blob.size) throw new Error('empty image');
+    objectUrl = URL.createObjectURL(blob);
+    const image = new Image();
+    image.decoding = 'async';
+    image.src = objectUrl;
+    await Promise.race([
+      new Promise((resolve, reject) => {
+        image.onload = resolve;
+        image.onerror = () => reject(new Error('decode failed'));
+      }),
+      timeout,
+    ]);
+    if (token !== cityImagery.token || state.selected !== city) return;
+
+    const texture = new THREE.Texture(image);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.wrapS = THREE.ClampToEdgeWrapping;
+    texture.wrapT = THREE.ClampToEdgeWrapping;
+    texture.minFilter = THREE.LinearMipmapLinearFilter;
+    texture.magFilter = THREE.LinearFilter;
+    texture.generateMipmaps = true;
+    texture.anisotropy = Math.min(8, maxAnisotropy);
+    texture.needsUpdate = true;
+
+    cityImagery.controller = null;
+    cityImagery.loadingCity = null;
+    cityImagery.loaded++;
+    cacheCityTexture(city, texture);
+    queueCityImagery(texture, city, patch.rect);
+  } catch (error) {
+    if (token !== cityImagery.token || state.selected !== city) return;
+    cityImagery.controller = null;
+    cityImagery.loadingCity = null;
+    cityImagery.failed++;
+    cityImagery.lastError = error?.name === 'AbortError' ? 'timeout' : String(error?.message || error);
+    cityImagery.targetMix = 0;
+    cityImagery.pendingCity = null;
+    cityImagery.pendingTexture = null;
+    state.deepZoom = false;
+    state.targetDistance = clamp(state.targetDistance, minDistance(), maxDistance());
+    setCityImageryLabel('error', '城市影像暂不可用 · 已回退本地全球底图');
+  } finally {
+    clearTimeout(timer);
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
+  }
+}
+
+function showCityImagery(city) {
+  const patch = cityPatch(city);
+  cityImagery.token++;
+  cityImagery.controller?.abort();
+  cityImagery.controller = null;
+  cityImagery.loadingCity = null;
+  cityImagery.pendingCity = null;
+  cityImagery.pendingTexture = null;
+  cityImagery.pendingRect = null;
+  cityImagery.targetMix = 0;
+  state.deepZoom = false;
+  cityImagery.lastError = '';
+
+  if (!cityImagery.enabled) {
+    state.deepZoom = false;
+    const why = navigator.connection?.saveData ? '数据节省模式已开启' : '已关闭在线影像';
+    setCityImageryLabel('error', `${why} · 使用本地全球底图`);
+    return;
+  }
+  if (navigator.onLine === false) {
+    state.deepZoom = false;
+    setCityImageryLabel('error', '当前离线 · 使用本地全球底图');
+    return;
+  }
+  state.deepZoom = true;
+
+  const cached = cityImagery.cache.get(city);
+  if (cached) {
+    cityImagery.cache.delete(city);
+    cityImagery.cache.set(city, cached);
+    queueCityImagery(cached, city, patch.rect);
+    return;
+  }
+
+  setCityImageryLabel('loading', '正在加载城市高清影像…');
+  const token = cityImagery.token;
+  const controller = new AbortController();
+  cityImagery.controller = controller;
+  cityImagery.loadingCity = city;
+  cityImagery.requests++;
+  requestCityImagery(city, patch, token, controller);
+}
+
+function hideCityImagery() {
+  cityImagery.token++;
+  cityImagery.controller?.abort();
+  cityImagery.controller = null;
+  cityImagery.loadingCity = null;
+  cityImagery.activeCity = null;
+  cityImagery.pendingCity = null;
+  cityImagery.pendingTexture = null;
+  cityImagery.pendingRect = null;
+  cityImagery.targetMix = 0;
+  setCityImageryLabel('idle', '全球底图');
+}
+
+function updateCityImagery(dt) {
+  if (cityImagery.pendingTexture && cityImagery.pendingCity && cityImagery.mix < 0.05) {
+    applyCityImagery(cityImagery.pendingTexture, cityImagery.pendingCity, cityImagery.pendingRect);
+  }
+  const target = cityImagery.targetMix;
+  if (Math.abs(cityImagery.mix - target) > 0.0005) {
+    cityImagery.mix = damp(cityImagery.mix, target, target > cityImagery.mix ? 4.5 : 7.5, dt);
+  } else {
+    cityImagery.mix = target;
+  }
+  // Once a hidden/failed patch has fully faded, drop the GPU texture reference
+  // so it becomes eligible for the LRU eviction.
+  if (target === 0 && cityImagery.mix <= 0.0005 && !cityImagery.pendingTexture) {
+    cityImagery.mix = 0;
+    if (cityImagery.activeTexture) {
+      earthUniforms.uCityMap.value = cityFallbackTexture;
+      cityImagery.activeCity = null;
+      cityImagery.activeTexture = null;
+    }
+  }
+  earthUniforms.uCityMix.value = cityImagery.mix;
+}
 
 /* ------------------------------------------------------------
    post processing
@@ -773,7 +1075,9 @@ function computeBaseDistance() {
 }
 
 function focusDistance() {
-  return state.baseDistance * (window.innerWidth < 900 ? 1.02 : 0.8);
+  // Cities are framed close enough for their high-resolution patch to read
+  // clearly, leaving a little room for the info card / phone panel.
+  return window.innerWidth < 900 ? 1.16 : 1.10;
 }
 
 function computeGlobeTarget() {
@@ -785,14 +1089,17 @@ function computeGlobeTarget() {
       y: portrait ? 0.52 : 0.05,
     };
   }
+  // World-space offsets shrink with altitude so close city views keep the
+  // same on-screen framing instead of sliding out of the viewport.
+  const zoom = clamp((camera.position.z - 1) / Math.max(state.baseDistance - 1, 0.5), 0.001, 1);
   if (portrait) {
-    return { x: 0, y: state.selected ? 0.82 : 0.42 };
+    return { x: 0, y: (state.selected ? 0.82 : 0.42) * zoom };
   }
-  return { x: state.selected ? -0.34 : 0.02, y: 0.02 };
+  return { x: (state.selected ? -0.34 : 0.02) * zoom, y: 0.02 * zoom };
 }
 
 function minDistance() {
-  return ZOOM_FLOOR;
+  return state.selected && state.deepZoom ? ZOOM_FLOOR : ZOOM_ORBIT_FLOOR;
 }
 
 function maxDistance() {
@@ -912,6 +1219,7 @@ function selectCity(city) {
   $('cityZone').textContent = city.zone;
   updateCityMeta(city);
   cityPanel.classList.remove('is-hidden');
+  showCityImagery(city);
 
   const to = cityQuaternion(city);
   state.focusTween = {
@@ -920,7 +1228,11 @@ function selectCity(city) {
     t: 0,
     duration: 1.1,
   };
-  state.targetDistance = focusDistance();
+  // Only dive to the close-up framing when the city patch can actually load;
+  // offline / disabled / failed imagery stays at the sharp 8K globe floor.
+  state.targetDistance = state.deepZoom
+    ? focusDistance()
+    : Math.max(focusDistance(), ZOOM_ORBIT_FLOOR);
   clockAccum = 0;
 }
 
@@ -932,6 +1244,8 @@ function clearCity() {
   state.focusTween = null;
   state.autoSpin = true;
   state.targetDistance = state.baseDistance;
+  state.deepZoom = false;
+  hideCityImagery();
 }
 
 function rotateGlobe(dx, dy) {
@@ -939,8 +1253,9 @@ function rotateGlobe(dx, dy) {
   if (Math.abs(dx) + Math.abs(dy) < 0.00001) return;
 
   if (state.selected) {
-    // Dragging out of a city hands control back to the viewer, so keep the
-    // current zoom instead of snapping back out to orbit.
+    // Dragging out of a city hands control back to the viewer. Keep the
+    // current zoom, but never below the sharp globe floor (deep zoom is tied
+    // to the city imagery patch that is fading out).
     const keep = state.targetDistance;
     clearCity();
     state.targetDistance = clamp(keep, minDistance(), maxDistance());
@@ -1066,7 +1381,7 @@ function handleHandFrame(frame) {
       };
     } else {
       const ratio = hand.zoomStart.distance / Math.max(frame.twoHandDistance, 0.04);
-      const height = Math.max(hand.zoomStart.target - 1, 0.08);
+      const height = Math.max(hand.zoomStart.target - 1, MIN_ZOOM_HEIGHT);
       const wanted = 1 + height * Math.pow(ratio, 1.25);
       state.targetDistance = clamp(wanted, minDistance(), maxDistance());
     }
@@ -1292,7 +1607,7 @@ canvas.addEventListener('pointermove', (event) => {
     const [a, b] = [...pointers.values()];
     const distance = Math.max(Math.hypot(a.x - b.x, a.y - b.y), 20);
     const ratio = state.multiTouch.distance / distance;
-    const height = Math.max(state.multiTouch.target - 1, 0.08);
+    const height = Math.max(state.multiTouch.target - 1, MIN_ZOOM_HEIGHT);
     state.targetDistance = clamp(1 + height * ratio, minDistance(), maxDistance());
     return;
   }
@@ -1337,7 +1652,7 @@ window.addEventListener('wheel', (event) => {
   // Zoom relative to the altitude above the surface, so each wheel notch feels
   // the same near the ground as it does from orbit.
   const factor = Math.exp(clamp(event.deltaY, -160, 160) * 0.0012);
-  const height = Math.max(state.targetDistance - 1, 0.08);
+  const height = Math.max(state.targetDistance - 1, MIN_ZOOM_HEIGHT);
   state.targetDistance = clamp(1 + height * factor, minDistance(), maxDistance());
 }, { passive: false });
 
@@ -1367,15 +1682,23 @@ function updateMarkers() {
   const width = window.innerWidth;
   const height = window.innerHeight;
   globe.getWorldPosition(tempGlobePos);
-  // City glows shrink as the camera approaches so they never turn into suns.
-  const altitude = clamp((camera.position.z - 1) / Math.max(state.baseDistance - 1, 0.5), 0.14, 1);
-  const glowScale = 0.055 * altitude;
+  // City glows shrink as the camera approaches and fade out near the surface
+  // so close-ups stay clear. Anchors also settle onto the surface to avoid
+  // parallax between a marker and the city imagery beneath it.
+  const altitude = clamp((camera.position.z - 1) / Math.max(state.baseDistance - 1, 0.5), 0, 1);
+  const glowScale = 0.055 * altitude * THREE.MathUtils.smoothstep(altitude, 0.03, 0.26);
+  const lift = 1 + 0.008 * THREE.MathUtils.smoothstep(altitude, 0.02, 0.35);
 
   for (const city of cityObjects) {
     const cache = city.cache;
-    if (Math.abs(cache.glow - glowScale) > 0.0004) {
+    if (!Number.isFinite(cache.glow) || Math.abs(cache.glow - glowScale) > 0.00002) {
       cache.glow = glowScale;
       city.sprite.scale.setScalar(glowScale);
+      city.sprite.visible = glowScale > 0.00002;
+    }
+    if (!Number.isFinite(cache.lift) || Math.abs(cache.lift - lift) > 0.00002) {
+      cache.lift = lift;
+      city.anchor.position.copy(city.anchorDir).multiplyScalar(lift);
     }
     city.anchor.getWorldPosition(tempWorld);
     tempNormal.copy(tempWorld).sub(tempGlobePos).normalize();
@@ -1485,10 +1808,13 @@ function updateGlobe(dt, time) {
   globe.position.x = damp(globe.position.x, placement.x, 2.3, dt);
   globe.position.y = damp(globe.position.y, placement.y, 2.3, dt);
 
+  const altitude = clamp((camera.position.z - 1) / Math.max(state.baseDistance - 1, 0.5), 0, 1);
+  // Thin the cloud veil during close surface inspection so the city patch reads.
+  cloudMaterial.uniforms.uOpacity.value = 0.3 * (0.35 + 0.65 * THREE.MathUtils.smoothstep(altitude, 0.015, 0.22));
+
   if (state.autoSpin && !state.selected && !state.handPaused) {
     // Ambient spin fades out as the camera drops toward the surface so a
     // close-up map stays still enough to inspect.
-    const altitude = clamp((camera.position.z - 1) / Math.max(state.baseDistance - 1, 0.5), 0, 1);
     const drift = THREE.MathUtils.smoothstep(altitude, 0.45, 0.95);
     if (drift > 0) spin.rotation.y += dt * 0.016 * drift;
   }
@@ -1509,6 +1835,13 @@ function updateGlobe(dt, time) {
 
 function updateCamera(dt) {
   camera.position.z = damp(camera.position.z, state.targetDistance, 3.6, dt);
+  // Pull the near plane in with the camera so the surface is never clipped
+  // during city-level close-ups.
+  const near = clamp((camera.position.z - 1) * 0.25, 0.002, 0.1);
+  if (Math.abs(camera.near - near) > 0.0005) {
+    camera.near = near;
+    camera.updateProjectionMatrix();
+  }
   camera.lookAt(0, 0, 0);
 }
 
@@ -1573,6 +1906,7 @@ function animate() {
 
   updateGlobe(dt, time);
   updateCamera(dt);
+  updateCityImagery(dt);
   updateMarkers();
   updateCursor(dt);
   updateOrbit(dt, time);
@@ -1630,6 +1964,8 @@ if (urlParams.has('debug')) {
     tracker,
     quality,
     use8kDay,
+    cityImagery,
+    cityPatch,
     selectCity: (name) => selectCity(cityObjects.find((city) => city.name === name || city.en === name)),
     clearCity,
     rotate: rotateGlobe,
